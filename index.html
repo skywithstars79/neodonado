@@ -675,24 +675,31 @@
     });
 
     async function init() {
+      const urlRoom = new URLSearchParams(window.location.search).get("room") || "";
       const savedSession = localStorage.getItem("neodonado_fb_session");
       if (savedSession) {
         const s = JSON.parse(savedSession);
-        try {
-          const snap = await get(ref(db, `rooms/${s.roomCode}`));
-          const room = snap.val();
-          if (room && room.players && room.players[s.playerId] && room.status !== "CLOSED") {
-            role = "student";
-            currentRoomCode = s.roomCode;
-            myPlayerId = s.playerId;
-            setupStudentPresence(currentRoomCode, myPlayerId);
-            subscribeToRoom(currentRoomCode);
-            return;
-          } else {
-            localStorage.removeItem("neodonado_fb_session");
+        // 1. 새 QR코드(다른 방 번호)로 접속했다면 기존 방 기억을 즉시 삭제
+        if (urlRoom && urlRoom !== s.roomCode) {
+          localStorage.removeItem("neodonado_fb_session");
+        } else {
+          try {
+            const snap = await get(ref(db, `rooms/${s.roomCode}`));
+            const room = snap.val();
+            // 2. 이미 최종 결과(FINAL_RESULT)가 끝난 방은 자동 복귀하지 않음
+            if (room && room.players && room.players[s.playerId] && room.status !== "CLOSED" && room.status !== "FINAL_RESULT") {
+              role = "student";
+              currentRoomCode = s.roomCode;
+              myPlayerId = s.playerId;
+              setupStudentPresence(currentRoomCode, myPlayerId);
+              subscribeToRoom(currentRoomCode);
+              return;
+            } else {
+              localStorage.removeItem("neodonado_fb_session");
+            }
+          } catch (err) {
+            console.error(err);
           }
-        } catch (err) {
-          console.error(err);
         }
       }
       render();
