@@ -1363,6 +1363,24 @@
           });
         });
 
+        // ⚡ 너도? 나도! (스페셜) 최다 달성 학생 계산
+        const specialCountMap = {};
+        targetRounds.forEach(r => {
+          toArr(r.calledWords).forEach(c => {
+            if (c.isSpecial) {
+              toArr(c.matchedPlayerIds).forEach(pid => {
+                specialCountMap[pid] = (specialCountMap[pid] || 0) + 1;
+              });
+            }
+          });
+        });
+        let maxSpecial = 0;
+        let topSpecialIds = [];
+        Object.entries(specialCountMap).forEach(([pid, cnt]) => {
+          if (cnt > maxSpecial) { maxSpecial = cnt; topSpecialIds = [pid]; }
+          else if (cnt === maxSpecial && maxSpecial > 0) topSpecialIds.push(pid);
+        });
+        
         if (isFinal && !confettiFiredForFinal) {
           confettiFiredForFinal = true;
           setTimeout(() => { window.launchConfetti(); SoundFX.playFanfare(); }, 1200);
@@ -1402,10 +1420,20 @@
             ${tabBarHtml}
             <p style="text-align:center; margin:6px 0 0; font-weight:700; color:var(--purple);">${subTitle}</p>
             ${buildPodiumHtml(sortedWithScore, isFinal && finalViewTab === "total")}
-            ${bestCalls.length > 0 ? `
-              <div class="highlight-box">
-                <span class="badge badge-special">🏆 ${activeTab === 'total' ? '전체' : activeTab + '라운드'} 최고의 공감왕</span>
-                <h2 style="margin:10px 0 0; font-size:24px;">${bestCalls.map(c => `${room.players[c.callerId]?.nickname} ("${c.word}", ${c.matchCount}명 일치!)`).join(" / ")}</h2>
+            ${(bestCalls.length > 0 || topSpecialIds.length > 0) ? `
+              <div class="row" style="align-items:stretch; margin-bottom:16px;">
+                ${bestCalls.length > 0 ? `
+                  <div class="highlight-box" style="flex:1; margin-bottom:0; min-width:260px;">
+                    <span class="badge badge-special">🏆 ${activeTab === 'total' ? '전체' : activeTab + '라운드'} 최고의 공감왕</span>
+                    <h2 style="margin:10px 0 0; font-size:22px;">${bestCalls.map(c => `${room.players[c.callerId]?.nickname} ("${c.word}", ${c.matchCount}명)`).join(" / ")}</h2>
+                  </div>
+                ` : ""}
+                ${topSpecialIds.length > 0 ? `
+                  <div class="highlight-box" style="flex:1; margin-bottom:0; min-width:260px; background:#FFF1F2;">
+                    <span class="badge" style="background:#FFE4E6; color:#BE123C;">⚡ ${activeTab === 'total' ? '전체' : activeTab + '라운드'} 너도? 나도! 왕</span>
+                    <h2 style="margin:10px 0 0; font-size:22px; color:#BE123C;">${topSpecialIds.map(id => room.players[id]?.nickname).join(", ")} (${maxSpecial}회!)</h2>
+                  </div>
+                ` : ""}
               </div>
             ` : ""}
             <h3 style="margin-bottom:8px;">전체 순위표 (1등~${sortedWithScore.length}등 · 휠을 굴려 확인해요 👇)</h3>
