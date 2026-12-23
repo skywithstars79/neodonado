@@ -311,6 +311,33 @@
       animation: pop 0.22s ease;
     }
 
+    .rejoin-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+      gap: 10px;
+      max-height: 280px;
+      overflow-y: auto;
+      margin: 16px 0 20px;
+      padding: 4px;
+    }
+    .rejoin-btn {
+      padding: 12px 10px;
+      border-radius: 14px;
+      border: 2.5px solid var(--border);
+      background: #fff;
+      font-family: 'Jua', sans-serif;
+      font-size: 18px;
+      cursor: pointer;
+      color: var(--ink);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      box-shadow: 0 3px 0 #CBD5E1;
+    }
+    .rejoin-btn.offline { background: #FEF9C3; border-color: #D97706; }
+    .rejoin-btn:hover { transform: translateY(-2px); }
+
     .kbd-hint {
       display: inline-block;
       padding: 2px 8px;
@@ -588,8 +615,9 @@
     let selectedWord = null;
     let finalViewTab = "total";
     let inspectedWordIdx = null;
+    let rejoinModalRoom = null; // 이미 시작된 방에 들어올 때 명단 선택 팝업용
     let timerInterval = null;
-    let saveDebounce = null;
+    let saveDebounces = {}; // 칸별 독립 디바운스
     let confettiFiredForFinal = false;
     let lastSoundKey = "";
     let lastRenderPhaseKey = "";
@@ -598,6 +626,22 @@
     const toArr = (v) => !v ? [] : (Array.isArray(v) ? v : Object.values(v));
     const shuffle = (arr) => [...arr].sort(() => Math.random() - 0.5);
     const calcSpecialScore = (count, useSpecial) => (!useSpecial || count <= 3) ? 0 : Math.round((count * 2) / 3);
+    const normName = (s) => String(s || "").normalize("NFC").replace(/\s+/g, "").toLowerCase();
+
+    function persistStudentSession(code, pid, nickname) {
+      try {
+        localStorage.setItem("neodonado_fb_session", JSON.stringify({ roomCode: code, playerId: pid, nickname }));
+      } catch (e) {}
+      // URL에도 방 번호와 학생 ID를 남겨 인앱 브라우저/시크릿 모드 새로고침에도 자동 복구
+      try {
+        const nextUrl = `${window.location.pathname}?room=${encodeURIComponent(code)}&pid=${encodeURIComponent(pid)}`;
+        window.history.replaceState(null, "", nextUrl);
+      } catch (e) {}
+    }
+
+    function clearStudentSession() {
+      try { localStorage.removeItem("neodonado_fb_session"); } catch (e) {}
+    }
 
     window.launchConfetti = () => {
       const canvas = document.getElementById("confetti-canvas");
@@ -655,6 +699,17 @@
       onDisconnect(onlineRef).set(false);
     }
 
+    // 태블릿 화면이 꺼졌다 켜지거나 와이파이가 복구될 때 온라인 상태 즉시 재연결
+    function handleWakeUp() {
+      if (role === "student" && currentRoomCode && myPlayerId) {
+        setupStudentPresence(currentRoomCode, myPlayerId);
+      }
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") handleWakeUp();
+    });
+    window.addEventListener("online", handleWakeUp);
+
     window.addEventListener("keydown", (e) => {
       if (role !== "host" || !currentRoomData) return;
       if (e.code === "Escape" && inspectedWordIdx !== null) {
@@ -674,34 +729,69 @@
       }
     });
 
+    // ==========================================
+    // 🔄 자동 복구 초기화 (URL pid 우선 + localStorage 보조)
+    // ==========================================
+    async function tryAutoResume(roomCode, pid) {
+      try {
+        const snap = await get(ref(db, `rooms/${roomCode}`));
+        const room = snap.val();
+        if (room && room.players && room.players[pid] && room.status !== "CLOSED" && room.status !== "FINAL_RESULT") {
+          role = "student";
+          currentRoomCode = roomCode;
+          myPlayerId = pid;
+          persistStudentSession(roomCode, pid, room.players[pid].nickname);
+          setupStudentPresence(roomCode, pid);
+          subscribeToRoom(roomCode);
+          return true;
+        }
+      } catch (err) {
+        console.error(err);
+      }
+      return false;
+    }
+
     async function init() {
-      const urlRoom = new URLSearchParams(window.location.search).get("room") || "";
-      const savedSession = localStorage.getItem("neodonado_fb_session");
-      if (savedSession) {
-        const s = JSON.parse(savedSession);
-        // 1. 새 QR코드(다른 방 번호)로 접속했다면 기존 방 기억을 즉시 삭제
-        if (urlRoom && urlRoom !== s.roomCode) {
-          localStorage.removeItem("neodonado_fb_session");
+      const params = new URLSearchParams(window.location.search);
+      const urlRoom = (params.get("room") || "").trim();
+      const urlPid = (params.get("pid") || "").trim();
+
+      let saved = null;
+      try {
+        const raw = localStorage.getItem("neodonado_fb_session");
+        if (raw) saved = JSON.parse(raw);
+      } catch (e) {}
+
+      // 복구 시도 대상 결정
+      let candidateRoom = "";
+      let candidatePid = "";
+
+      if (urlRoom && urlPid) {
+        candidateRoom = urlRoom;
+        candidatePid = urlPid;
+      } else if (saved && saved.roomCode && saved.playerId) {
+        if (urlRoom && urlRoom !== saved.roomCode) {
+          // 새 방 QR코드로 접속한 경우 이전 방 기록 삭제
+          clearStudentSession();
         } else {
-          try {
-            const snap = await get(ref(db, `rooms/${s.roomCode}`));
-            const room = snap.val();
-            // 2. 이미 최종 결과(FINAL_RESULT)가 끝난 방은 자동 복귀하지 않음
-            if (room && room.players && room.players[s.playerId] && room.status !== "CLOSED" && room.status !== "FINAL_RESULT") {
-              role = "student";
-              currentRoomCode = s.roomCode;
-              myPlayerId = s.playerId;
-              setupStudentPresence(currentRoomCode, myPlayerId);
-              subscribeToRoom(currentRoomCode);
-              return;
-            } else {
-              localStorage.removeItem("neodonado_fb_session");
-            }
-          } catch (err) {
-            console.error(err);
-          }
+          candidateRoom = saved.roomCode;
+          candidatePid = saved.playerId;
         }
       }
+
+      if (candidateRoom && candidatePid) {
+        document.getElementById("app").innerHTML = `
+          <div class="card" style="text-align:center; padding:48px 24px;">
+            <div class="mascot-wrap">${MASCOT_SVG}</div>
+            <h2 style="color:var(--primary);">🔄 이전 게임에 다시 연결하는 중...</h2>
+            <p class="muted">잠시만 기다려 주세요!</p>
+          </div>
+        `;
+        const ok = await tryAutoResume(candidateRoom, candidatePid);
+        if (ok) return;
+        clearStudentSession();
+      }
+
       render();
     }
 
@@ -1010,38 +1100,62 @@
     window.setFinalTab = (tab) => { finalViewTab = tab; render(); };
 
     // ==========================================
-    // 🎒 학생 액션
+    // 🎒 학생 액션 (강화된 재접속 복구 루틴)
     // ==========================================
+    function enterAsExistingStudent(code, player) {
+      rejoinModalRoom = null;
+      role = "student";
+      currentRoomCode = code;
+      myPlayerId = player.id;
+      persistStudentSession(code, player.id, player.nickname);
+      setupStudentPresence(code, player.id);
+      subscribeToRoom(code);
+    }
+
     window.joinRoom = async () => {
       const code = document.getElementById("join-code").value.trim();
       const nickname = document.getElementById("join-name").value.trim();
-      if (!code || !nickname) return alert("방 번호와 이름을 입력해 주세요!");
+      if (!code) return alert("방 번호를 입력해 주세요!");
 
       const snap = await get(ref(db, `rooms/${code}`));
       const room = snap.val();
       if (!room) return alert("존재하지 않는 방 번호예요. 선생님이 알려주신 번호를 확인해 주세요!");
 
       const players = Object.values(room.players || {});
-      const existing = players.find(p => p.nickname === nickname);
+      const targetNorm = normName(nickname);
+      const existing = targetNorm ? players.find(p => normName(p.nickname) === targetNorm) : null;
 
+      // 1. 기존 학생 이름과 일치하는 경우 (공백·조합 차이 무시)
       if (existing) {
-        if (existing.isOnline) return alert("이미 접속 중인 이름이에요!");
-        role = "student";
-        currentRoomCode = code;
-        myPlayerId = existing.id;
-        localStorage.setItem("neodonado_fb_session", JSON.stringify({ roomCode: code, playerId: myPlayerId, nickname }));
-        setupStudentPresence(code, myPlayerId);
-        subscribeToRoom(code);
+        if (existing.isOnline) {
+          // Firebase 오프라인 감지 지연(30~60초) 때문에 아직 접속 중으로 보일 수 있으므로 확인 후 즉시 복구 허용
+          const ok = confirm(`"${existing.nickname}" 친구의 접속 기록이 남아 있어요!\n튕겨서 다시 들어오는 중이라면 [확인]을 눌러 이어서 참여하세요.`);
+          if (!ok) return;
+        }
+        enterAsExistingStudent(code, existing);
         return;
       }
 
-      if (room.status !== "LOBBY") return alert("이미 게임이 시작되었어요.");
+      // 2. 이미 게임이 시작되었는데 이름이 안 맞을 경우 → 명단에서 자기 이름 터치해 복구!
+      if (room.status !== "LOBBY") {
+        const humanPlayers = players.filter(p => !p.isBot);
+        if (humanPlayers.length === 0) {
+          return alert("이미 게임이 시작되었어요.");
+        }
+        rejoinModalRoom = room;
+        render();
+        return;
+      }
+
+      if (!nickname) return alert("내 이름을 입력해 주세요!");
       if (players.length >= 26) return alert("최대 정원(26명)이 가득 찼어요.");
 
+      // 3. 대기실 신규 입장
       const pid = "p_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+      const cleanNick = nickname.normalize("NFC");
       await set(ref(db, `rooms/${code}/players/${pid}`), {
         id: pid,
-        nickname,
+        nickname: cleanNick,
         isOnline: true,
         isBot: false,
         totalScore: 0,
@@ -1052,38 +1166,73 @@
       role = "student";
       currentRoomCode = code;
       myPlayerId = pid;
-      localStorage.setItem("neodonado_fb_session", JSON.stringify({ roomCode: code, playerId: pid, nickname }));
+      persistStudentSession(code, pid, cleanNick);
       setupStudentPresence(code, pid);
       subscribeToRoom(code);
     };
 
+    window.rejoinAsPlayer = (code, pid) => {
+      if (!rejoinModalRoom || !rejoinModalRoom.players?.[pid]) return;
+      const player = rejoinModalRoom.players[pid];
+      const msg = player.isOnline
+        ? `"${player.nickname}" 친구로 다시 이어서 참여할까요?\n(본인 이름이 맞는지 꼭 확인해 주세요!)`
+        : `"${player.nickname}" 친구로 이어서 참여할까요?`;
+      if (!confirm(msg)) return;
+      enterAsExistingStudent(code, player);
+    };
+
+    window.closeRejoinModal = () => {
+      rejoinModalRoom = null;
+      render();
+    };
+
+    function commitSingleWord(idx, val) {
+      if (!currentRoomData || currentRoomData.status !== "INPUT") return;
+      const rNum = currentRoomData.currentRound;
+      const trimmed = String(val || "").trim();
+      const myArr = toArr(currentRoomData.rounds?.[rNum]?.submissions?.[myPlayerId]);
+      if (trimmed && myArr.some((w, i) => i !== idx && String(w || "").trim() === trimmed)) {
+        alert("이미 쓴 단어예요! 다른 단어를 써 볼까요?");
+        const el = document.getElementById("word_" + idx);
+        if (el) el.value = "";
+        set(ref(db, `rooms/${currentRoomCode}/rounds/${rNum}/submissions/${myPlayerId}/${idx}`), "");
+      } else {
+        set(ref(db, `rooms/${currentRoomCode}/rounds/${rNum}/submissions/${myPlayerId}/${idx}`), trimmed);
+      }
+    }
+
     window.onWordInput = (idx, val) => {
-      clearTimeout(saveDebounce);
-      saveDebounce = setTimeout(() => {
-        if (!currentRoomData || currentRoomData.status !== "INPUT") return;
-        const rNum = currentRoomData.currentRound;
-        const trimmed = val.trim();
-        const myArr = toArr(currentRoomData.rounds?.[rNum]?.submissions?.[myPlayerId]);
-        if (trimmed && myArr.some((w, i) => i !== idx && String(w || "").trim() === trimmed)) {
-          alert("이미 쓴 단어예요! 다른 단어를 써 볼까요?");
-          const el = document.getElementById("word_" + idx);
-          if (el) el.value = "";
-          set(ref(db, `rooms/${currentRoomCode}/rounds/${rNum}/submissions/${myPlayerId}/${idx}`), "");
-        } else {
-          set(ref(db, `rooms/${currentRoomCode}/rounds/${rNum}/submissions/${myPlayerId}/${idx}`), trimmed);
-        }
-      }, 350);
+      clearTimeout(saveDebounces[idx]);
+      saveDebounces[idx] = setTimeout(() => commitSingleWord(idx, val), 300);
+    };
+
+    window.saveWordNow = (idx, val) => {
+      clearTimeout(saveDebounces[idx]);
+      commitSingleWord(idx, val);
     };
 
     window.submitWords = async () => {
+      // 제출 직전 현재 입력칸 8개를 모두 확정 저장
       const rNum = currentRoomData.currentRound;
-      await set(ref(db, `rooms/${currentRoomCode}/rounds/${rNum}/submittedMap/${myPlayerId}`), true);
+      const arr = [];
+      for (let i = 0; i < 8; i++) {
+        clearTimeout(saveDebounces[i]);
+        const el = document.getElementById("word_" + i);
+        arr.push(el ? el.value.trim() : "");
+      }
+      await update(ref(db, `rooms/${currentRoomCode}/rounds/${rNum}`), {
+        [`submissions/${myPlayerId}`]: arr,
+        [`submittedMap/${myPlayerId}`]: true
+      });
     };
 
     window.selectStudentWord = (word) => { selectedWord = word; render(); };
     window.confirmStudentCall = () => { if (selectedWord) callWord(myPlayerId, selectedWord); };
     window.leaveStudent = () => {
-      localStorage.removeItem("neodonado_fb_session");
+      if (currentRoomCode && myPlayerId) {
+        set(ref(db, `rooms/${currentRoomCode}/players/${myPlayerId}/isOnline`), false);
+      }
+      clearStudentSession();
       window.location.href = window.location.pathname;
     };
 
@@ -1105,6 +1254,34 @@
       const app = document.getElementById("app");
       if (!role) {
         const urlRoom = new URLSearchParams(window.location.search).get("room") || "";
+
+        let rejoinModalHtml = "";
+        if (rejoinModalRoom) {
+          const humans = Object.values(rejoinModalRoom.players || {})
+            .filter(p => !p.isBot)
+            .sort((a, b) => Number(a.isOnline) - Number(b.isOnline)); // 튕긴(오프라인) 학생을 맨 위로 정렬
+          rejoinModalHtml = `
+            <div class="modal-backdrop" onclick="if(event.target===this) closeRejoinModal()">
+              <div class="modal-card">
+                <span class="badge badge-special">🔄 이미 진행 중인 방 (${rejoinModalRoom.code})</span>
+                <h2 style="font-size:26px; margin:12px 0 6px;">내 이름을 눌러 다시 이어하기!</h2>
+                <p class="muted" style="margin:0;">튕겼던 친구는 아래에서 본인 이름을 터치하면 바로 이어져요.</p>
+                <div class="rejoin-list">
+                  ${humans.map(p => `
+                    <button class="rejoin-btn ${!p.isOnline ? 'offline' : ''}" onclick="rejoinAsPlayer('${rejoinModalRoom.code}', '${p.id}')">
+                      <span>${p.nickname}</span>
+                      <span style="font-size:12px; font-family:'Noto Sans KR'; color:${!p.isOnline ? '#B45309' : '#059669'};">
+                        ${!p.isOnline ? '🟡 다시 입장 가능' : '🟢 접속 중'}
+                      </span>
+                    </button>
+                  `).join("")}
+                </div>
+                <button class="btn btn-outline" style="width:100%;" onclick="closeRejoinModal()">닫기</button>
+              </div>
+            </div>
+          `;
+        }
+
         app.innerHTML = `
           <div class="card" style="text-align:center; padding:36px 24px;">
             <div class="mascot-wrap">${MASCOT_SVG}</div>
@@ -1123,6 +1300,7 @@
               <button class="btn btn-secondary" onclick="joinRoom()" style="width:100%;">교실로 입장하기!</button>
             </div>
           </div>
+          ${rejoinModalHtml}
         `;
         return;
       }
@@ -1364,7 +1542,6 @@
           });
         });
 
-        // ⚡ 너도? 나도! (스페셜) 최다 달성 학생 계산
         const specialCountMap = {};
         targetRounds.forEach(r => {
           toArr(r.calledWords).forEach(c => {
@@ -1497,7 +1674,7 @@
             <div class="topic-box" style="font-size:26px; padding:14px;"><span class="topic-label">💡 주제</span>${r.topic}</div>
             ${isSubmitted ? `<p style="text-align:center; font-size:20px; font-family:'Jua'; color:var(--secondary-dark);">✅ 제출 완료! 다른 친구들을 기다리고 있어요.</p>` : `
               <div class="word-grid">
-                ${myWords.map((w, i) => `<input id="word_${i}" value="${String(w).replace(/"/g, "&quot;")}" placeholder="단어 ${i+1}" oninput="onWordInput(${i}, this.value)" />`).join("")}
+                ${myWords.map((w, i) => `<input id="word_${i}" value="${String(w).replace(/"/g, "&quot;")}" placeholder="단어 ${i+1}" oninput="onWordInput(${i}, this.value)" onblur="saveWordNow(${i}, this.value)" />`).join("")}
               </div>
               <button class="btn" style="width:100%; margin-top:12px;" onclick="submitWords()">✨ 작성 완료 (제출)</button>
             `}
